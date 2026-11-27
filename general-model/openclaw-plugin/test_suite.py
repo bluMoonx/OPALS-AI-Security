@@ -1,4 +1,4 @@
-"""Rigorous end-to-end test suite for the AURA gate.
+"""End-to-end tests for the AURA gate.
 
 Verifies the whole control plane, not just the model: scorer health, every
 detection layer, false-positive safety on benign traffic, plugin registration

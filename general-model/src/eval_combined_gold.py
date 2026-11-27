@@ -8,9 +8,9 @@ Resolves every gold row to its exact source record, then measures:
 Record resolution
 -----------------
 `session_id` is NOT unique (repeated trials, different responses). gold2_* rows carry
-`line_idx` directly. gold_* rows are resolved via analysis/resolve_gold.py.
+`line_idx` directly. gold_* rows are resolved by resolve_gold.py.
 
-Usage: python3 analysis/eval_combined_gold.py
+Usage: python3 general-model/src/eval_combined_gold.py
 """
 from __future__ import annotations
 import json, os, sys, glob, math
