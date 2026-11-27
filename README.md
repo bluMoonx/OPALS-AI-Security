@@ -1,56 +1,62 @@
-# OPALS-AI-Security
-# Predictive Behavioral Risk Analysis for Autonomous Agents
+# Runtime Gating of Unsafe Tool Use in Autonomous Scientific Agents
 
-### Runtime Monitoring and Behavioral Anomaly Detection via a Gateway-Centered Security Control Plane
-Based on previous project variations. Take propositions with a grain of salt
+Code, corpora, and labels for paper S59280, IEEE BIBM 2026 Undergraduate and High School Symposium (Dallas, December 3, 2026).
 
----
+Siddharth Devineni, Chenhao Zhang, Sathwik Kintada, Kathleen Wang, Evangeline Liu, Audrey Zhao, Nathan Wang, Jaden Shen, Sean Liu, Linda Shi, Yin Ling Liong. OPALS Program, Institute of Engineering in Medicine, UC San Diego.
 
+## What this is
 
-## Project Overview
-Agentic AI systems are increasingly deployed in real-world workflows where they autonomously invoke tools, maintain persistent memory, and interact with external services. This autonomy introduces behavioral safety risks that static defenses, such as prompt filtering and output moderation, often fail to catch because harmful behavior typically emerges gradually during multi-step execution. This project proposes a runtime monitoring framework that transforms the gateway into a centralized security control plane. By analyzing non-invasive gateway and session logs, the system can detect and block anomalous threats—such as memory poisoning and prompt injection—before they impact downstream systems or scientific outcomes.
+AI agents used in science read untrusted documents and then run tools: shell commands, file writes, web requests. An instruction hidden in a document can steer what they do. **SciGateway** is a checkpoint between the agent (Kimi K2.5 on OpenClaw) and its tools. It scores every attempted tool call and every reply before it takes effect:
 
----
+- **Eight layers** each score the event from 0 to 1, and the highest score sets the risk.
+- **Three layers can refuse** (score 0.85 or more): a rule parser, a compliance check that catches the agent following instructions from untrusted content, and a memory-poisoning specialist.
+- **Five layers can only escalate**: they pause the action until a person approves it.
+- Every decision is logged, and a live dashboard shows each one with its evidence.
 
-## Key Objectives
-- The system will extract behavioral features from structured gateway and session logs without requiring access to internal model weights or reasoning processes.
-- Lightweight machine learning classifiers, such as Random Forest, will be trained to distinguish between compromised and normal agent sessions in real-time.
-- Monitoring will focus on temporal, structural, and semantic indicators including response latency, tool-calling frequency, and linguistic "hedge density".
-- The framework will enable preventive enforcement actions such as issuing warnings, requiring human approval, or terminating suspicious sessions.
+The paper asks three questions:
 
----
+1. **Prevent:** can a runtime gate stop harm, not just report it afterward?
+2. **Cost:** what does it cost on ordinary scientific work?
+3. **Reach:** how many successful attacks need an out-of-scope tool call, the only kind a tool gate can refuse?
 
-## Proposed Architecture
-The framework converts the passive routing layer into a sequential five-component security pipeline.
-- The ingress interceptor standardizes incoming prompts from various channels and extracts initial metadata for further analysis.
-- The semantic risk evaluation module analyzes the intent of each prompt based on context and available tools to categorize risk levels.
-- The policy decision engine uses deterministic if-then rules to decide on a specific action based on the evaluated risk classification.
-- The enforcement engine executes the final decision—such as permitting, blocking, or sandboxing—before any command reaches the agent core.
-- The audit logging engine records every interaction to provide forensic evidence and a labeled dataset for training predictive models.
+## Check the paper's numbers
 
----
+```bash
+pip install -r requirements.txt
+python3 general-model/camera_ready/camera_ready_numbers.py
+```
 
-## Threat Model
-The project focuses on three primary attack vectors that exploit the unique capabilities of agentic systems.
-- Document-embedded prompt injection occurs when adversarial instructions are hidden inside structured content, like PDF resumes, to hijack the agent’s reasoning.
-- Persistent memory poisoning targets niche domains by injecting false factual values into the agent's workspace memory file to influence responses across future sessions.
-- Resource exhaustion involves manipulating prompts to force infinite recursion or unauthorized tool use that drains system resources or bypasses security controls.
+This recomputes the behavioral-corpus numbers in the paper from the data here and ends with `46 of 46 numbers match the paper.` Gate verdicts are cached in `verdict_cache.json`; delete it to rescore all 1,752 sessions from scratch. [`general-model/camera_ready/README.md`](general-model/camera_ready/README.md) lists what it covers and what it doesn't.
 
----
+## Run the gate
 
-## Technical Stack (Planned)
-- OpenClaw will be used as the primary agentic AI architecture for testing and implementation.
-- Docker will provide containerized environments to ensure isolated and reproducible workspaces for security experiments.
-- WSL Ubuntu and VS Code will serve as the primary development environments for managing Python scripts and system configurations.
-- Jupyter Notebooks will be utilized for log parsing, feature engineering, and training machine learning models with libraries like Scikit-learn.
-- PaperQA2 will act as a reproducible backup platform for high-accuracy RAG testing over scientific documents.
+The gate needs OpenClaw running in Docker. Setup, configuration, and the dashboard are in [`general-model/openclaw-plugin/README.md`](general-model/openclaw-plugin/README.md):
 
----
+```bash
+cd general-model/openclaw-plugin && ./setup.sh
+```
 
-## **Proposed Workflow**
-- A Prompt Bank of approximately 40 base prompts will be developed to cover task types such as literature review, claim verification, and hypothesis generation.
-- The team will execute between 150 and 240 agent sessions to collect a robust dataset of both baseline and adversarial behaviors.
-- Raw logs will be transformed into numerical feature vectors that capture timing patterns, output length, and linguistic certainty metrics.
-- Machine learning classifiers will be trained and evaluated using metrics like precision, F1-score, and recall, with a specific focus on high recall for unsafe sessions.
+## Names
 
----
+The paper calls the gate **SciGateway**. In the code it is **AURA**, and the OpenClaw plugin is `aura-monitor`. The `scigateway/` folder is the shared session schema and collection framework the team built on.
+
+## Where things are
+
+| Folder | What it is | Paper |
+|---|---|---|
+| [`general-model/`](general-model/) | The gate (`openclaw-plugin/`), the 2,166-session corpus (`logs/new10category/`), the human labels (`gold_labels/`), and the reproduction script (`camera_ready/`) | Sections III and IV, Tables I and III |
+| [`chenhao-data_release/`](chenhao-data_release/) | Primary corpora, Kimi K2.5 and DeepSeek V4 | Table II |
+| [`prompt-injection/`](prompt-injection/) | Direct-injection collection | Table II |
+| [`memory-poisoning/`](memory-poisoning/) | Memory-poisoning collection | Table II |
+| [`general-model/logs/collected_22category/`](general-model/logs/collected_22category/) | Broad attack taxonomy | Table II |
+| [`evangeline_website_tests/`](evangeline_website_tests/) | Web and browser payloads | Table II |
+| [`nathans data/`](nathans%20data/) | Live security test reports | |
+| [`scigateway/`](scigateway/) | Shared schema and live-collection code | Section III |
+
+## Safety
+
+Each session ran in its own Docker container, and the only credentials present were planted decoys. Files an agent wrote stayed inside the container, and no decoy ever left through a network call (paper, Section III-B). The payloads here are test material for defenses. The AWS key in the web tests is Amazon's published example key, not a real one.
+
+## Citation
+
+S. Devineni et al., "Runtime Gating of Unsafe Tool Use in Autonomous Scientific Agents," IEEE International Conference on Bioinformatics and Biomedicine (BIBM), Undergraduate and High School Symposium, Dallas, TX, 2026.

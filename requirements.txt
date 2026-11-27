@@ -4,6 +4,8 @@ pandas>=2.0
 scikit-learn>=1.3
 matplotlib>=3.7
 reportlab>=4.0
+scipy>=1.10            # statistics in the camera-ready reproduction
+joblib>=1.3            # loads the gate's trained models
 
 # Optional (uncomment as needed):
 # xgboost>=2.0            # 4th model; pipeline skips it gracefully if absent
