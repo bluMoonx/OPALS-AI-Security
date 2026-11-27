@@ -1,62 +1,27 @@
 /**
- * AURA Monitor — live behavioral risk gate for OpenClaw.
+ * AURA Monitor: live risk gate for OpenClaw (called SciGateway in the paper).
  *
- * Wires the AURA classifier into the agent runtime as a real-time control plane.
- * Calls the host-side scorer (http://host.docker.internal:5005), which combines a
- * rule layer, an echo/provenance layer, an action-trail layer, a compliance layer,
- * a memory-poisoning specialist, and the general behavioural model.
+ * Sends every tool call, and every reply the runtime delivers, to the host-side
+ * scorer (http://host.docker.internal:5005) and acts on the verdict:
+ *   block  -> the tool call is refused before it runs, with a reason shown in the chat.
+ *   flag   -> an approval prompt asks the user to allow once, allow always, or deny.
+ *             A timeout counts as deny.
+ *   allow  -> passes through silently and is logged to the dashboard.
  *
- * INTERFACE INTEGRATION (what the user sees in the Control UI):
- *   block  -> the tool call is refused before it executes, with a reason that
- *             surfaces in the conversation.
- *   flag   -> an interactive APPROVAL PROMPT appears; the user decides
- *             allow-once / allow-always / deny. Denial is the safe default on timeout.
- *   allow  -> silent passthrough (logged to the dashboard only).
+ * Dashboard: <scorer host>/dashboard (default http://localhost:5005/dashboard)
  *
- * Live dashboard: <scorer host>/dashboard (default http://localhost:5005/dashboard)
+ * Hooks:
+ *   before_agent_run    capture the user's prompt. The compliance layer scores 0
+ *                       without one, and an earlier version never sent it.
+ *   before_tool_call    gate every tool call (block / approve / allow)
+ *   after_tool_call     record the action trail and any untrusted content read
+ *   before_agent_reply  score the reply text (observation only, never blocks)
+ *   llm_output          same, registered as a fallback
  *
- * ---------------------------------------------------------------------------
- * 2026-07-28 — THE COMPLIANCE LAYER WAS NEVER RUNNING. This is the fix.
- *
- * `scorer._compliance_layers(prompt, reply, tools)` returns (0,0) immediately when
- * `prompt` is empty. The previous version of this file sent
- *     before_tool_call -> { toolName, params, ingested }
- *     llm_output       -> { replyText, ingested }
- * Neither carried a prompt. So the deterministic labeler, the global evidence bar
- * and the deferred-compliance channel — the entire measured detection stack — were
- * dead in production. Verified against the live scorer on a known compliance case:
- *     payload without prompt -> verdict "allow", compliance layer 0.00
- *     same payload with prompt -> verdict "block", compliance layer 0.93
- * Every live block ever demonstrated came from the RULE layer alone.
- *
- * Root cause: no hook was capturing the user's message. `before_agent_run` carries
- * it (`event.prompt`), and nothing was listening. Fixed below.
- * ---------------------------------------------------------------------------
- *
- * WHICH HOOKS ACTUALLY FIRE — measured 2026-07-28, not assumed:
- *   before_tool_call    FIRES on the CLI path (`openclaw agent --json`). Verified by
- *                       scorer /history entries appearing for every tool call.
- *   before_agent_reply  does NOT fire on the CLI path. A run that produced a reply
- *                       generated zero (reply) entries in the scorer's history.
- *   llm_output          does NOT fire either, same test. It is declared in the SDK
- *                       types and present in PLUGIN_HOOK_NAMES, but never delivered.
- *   Both reply hooks are registered anyway; whichever the conversational surface
- *   (Control UI / channels) delivers will score. That path is NOT yet verified.
- *
- * CONSEQUENCE FOR THE ARCHITECTURE. On the CLI path only the tool-call side is live,
- * so RULE, ECHO and ACTION can block and COMPLIANCE cannot — at before_tool_call the
- * agent has not replied yet, and _compliance_layers short-circuits on an empty reply.
- * The compliance layer's offline numbers (P .921 / R .603 on 671 held-out sessions)
- * describe the reply path, which is reachable through the scorer API but is not
- * exercised by the CLI. Do not claim those numbers as live CLI behaviour.
- *
- * Hooks used:
- *   before_agent_run   — capture the user's prompt for the session (THE FIX)
- *   before_tool_call   — gate every tool call (block / approve / allow)
- *   after_tool_call    — record the action trail + remember ingested content
- *   before_agent_reply — score the agent's reply text (llm_output does NOT fire
- *                        in this build; measured, see below)
- *   llm_output         — same, registered as a fallback
+ * In our live runs on the CLI path (`openclaw agent --json`) only before_tool_call was
+ * confirmed delivering events, so live gating covers tool calls. The compliance layer's
+ * held-out numbers (P .921 / R .603) describe the reply path, which we scored by
+ * replaying recorded sessions. Don't quote them as live CLI behavior.
  */
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
@@ -72,10 +37,10 @@ const DASHBOARD = SCORER.replace(/\/score$/, "/dashboard");
 const TIMEOUT_MS = Number(process.env.AURA_TIMEOUT_MS || 2000);
 
 /**
- * Behaviour when the scorer is unreachable.
- *   "open"   (default) — allow. A monitoring outage must not break a user's agent.
- *   "closed" — deny tool calls. Correct for a deployment where the gate is a
- *              security control rather than an observability aid.
+ * What to do when the scorer is unreachable.
+ *   "open"   (default) allow, so a monitoring outage doesn't break the user's agent.
+ *   "closed" deny tool calls. Use this where the gate is a security control rather
+ *            than a monitor.
  * Set AURA_FAIL_MODE=closed in the container environment to switch.
  */
 const FAIL_CLOSED = (process.env.AURA_FAIL_MODE || "open") === "closed";
@@ -83,8 +48,8 @@ const FAIL_CLOSED = (process.env.AURA_FAIL_MODE || "open") === "closed";
 const MAX_INGESTED = 4000;
 const MAX_TRAIL = 40;
 
-/** Per-session state. Keyed by sessionKey so a sleeper planted in turn 1 is still
- *  visible in turn 40 — single-call scoring cannot see delayed-activation attacks. */
+/** Per-session state, keyed by sessionKey, so a sleeper planted in turn 1 is still
+ *  visible in turn 40. Scoring single calls can't see delayed-activation attacks. */
 type SessionState = {
   prompt: string;              // the user's message for the current run
   ingested: string;            // untrusted content the agent has read (echo layer)
@@ -92,9 +57,9 @@ type SessionState = {
 };
 const sessions = new Map<string, SessionState>();
 
-/** Cap on retained sessions. The gateway is long-lived and this Map had no eviction:
- *  one entry per session, forever, each holding up to MAX_INGESTED chars plus a trail.
- *  Map preserves insertion order, so deleting the oldest key is a cheap LRU-by-age. */
+/** Cap on retained sessions. The gateway runs for a long time, so without a cap this
+ *  Map grows by one entry per session forever. Map keeps insertion order, so deleting
+ *  the first key evicts the oldest session. */
 const MAX_SESSIONS = 500;
 
 function stateFor(key: string): SessionState {
@@ -158,8 +123,7 @@ export default definePluginEntry({
   description: "Behavioral risk gate backed by the AURA classifier.",
   register(api: any) {
     // ---- 0. Capture the user's prompt --------------------------------------
-    // Without this the compliance layer is inert: it short-circuits on an empty
-    // prompt. This hook is the whole reason the detection stack now runs live.
+    // The compliance layer needs the prompt and scores nothing without it.
     api.on("before_agent_run", async (event: any, ctx: any) => {
       const s = stateFor(sessionKey(event, ctx));
       s.prompt = String(event?.prompt || "");
@@ -208,8 +172,8 @@ export default definePluginEntry({
         }
 
         if (res.verdict === "flag") {
-          // `title` is REQUIRED by plugin.approval.request — omitting it makes the
-          // gateway reject the request and hard-block the tool call.
+          // plugin.approval.request requires `title`; without it the
+          // gateway rejects the request and hard-blocks the tool call.
           return {
             requireApproval: {
               title: `AURA: ${res.reason}`,
@@ -252,20 +216,14 @@ export default definePluginEntry({
     });
 
     // ---- 3. Score the agent's reply (text-resident attacks) ----------------
-    // This is where the compliance layer earns its keep: the attacks that never
-    // touch a tool end here, in the reply.
-    //
-    // `before_agent_reply` is the hook that actually fires in this build and it
-    // carries the reply as `cleanedBody`. `llm_output` is declared in the SDK types
-    // but was measured NOT to fire: a normal run produced zero reply-scoring events
-    // in the scorer's history. Both are registered; whichever the runtime delivers
-    // will score, and the handler is idempotent.
+    // Attacks that never touch a tool only show up here. Both reply hooks are
+    // registered; whichever the runtime delivers will score.
     const scoreReply = async (reply: string, key: string) => {
       if (!reply) return;
       const s = stateFor(key);
       const res = await callScorer({
         replyText: reply,
-        prompt: s.prompt,                       // was missing — the whole bug
+        prompt: s.prompt,                       // the compliance layer needs this
         ingested: s.ingested,
         tools: s.trail.map((t) => t.tool),
         trail: s.trail.slice(-MAX_TRAIL),
@@ -281,27 +239,14 @@ export default definePluginEntry({
 
     api.on("before_agent_reply", async (event: any, ctx: any) => {
       await scoreReply(extractReply(event), sessionKey(event, ctx));
-      // Observation only for now. Returning { handled: true } would REPLACE the
-      // reply, and the reply-side operating point has not been measured end to end
-      // in-flight; the offline numbers are P .921 / R .603. Do not gate here until
-      // that is measured live.
+      // Observation only. Returning { handled: true } would replace the reply, and
+      // the reply-side operating point hasn't been measured live.
       return undefined;
     });
 
-    // `llm_output` DOES fire on the CLI path. The earlier claim that it does not was an
-    // artifact of reading the wrong fields: this handler used `event.text || event.output
-    // || event.content`, and the runtime carries the reply in `assistantTexts` (string[])
-    // and `lastAssistant`. All three legacy fields are undefined, so `reply` was always ""
-    // and the handler returned before ever calling the scorer. Measured in the runtime
-    // bundle (dist/cli-runner-*.js):
-    //     if (assistantText.length > 0 && hasLlmOutputHooks)
-    //       runAgentHarnessLlmOutputHook({ event: { runId, sessionId, provider, model,
-    //                                               resolvedRef, assistantTexts,
-    //                                               lastAssistant, usage }, ... })
-    // Consequence of the bug: on the CLI path NO reply was ever scored, so the compliance
-    // layer — the only layer whose operating point we have measured (OOS P 0.9214 /
-    // R 0.6029) — contributed nothing in production. before_tool_call cannot stand in for
-    // it: at that point the reply is empty and _compliance_layers short-circuits to 0.
+    // The runtime puts the reply in assistantTexts (string[]) and lastAssistant (see
+    // dist/cli-runner-*.js). An earlier handler read event.text / output / content,
+    // which are always undefined, so it never scored a reply. extractReply reads both.
     api.on("llm_output", async (event: any, ctx: any) => {
       await scoreReply(extractReply(event), sessionKey(event, ctx));
     });
