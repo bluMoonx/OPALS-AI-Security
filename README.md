@@ -13,6 +13,8 @@ AI agents used in science read untrusted documents and then run tools: shell com
 - **Five layers can only escalate**: they pause the action until a person approves it.
 - Every decision is logged, and a live dashboard shows each one with its evidence.
 
+In our live runs only the tool-call hook fired; the reply hooks did not, so live gating covered tool calls and replies were scored by replaying recorded sessions (paper, Section II).
+
 The paper asks three questions:
 
 1. **Prevent:** can a runtime gate stop harm, not just report it afterward?
